@@ -1,0 +1,22 @@
+# credentials
+config/.env
+
+# data — large files, not committed
+data/raw/
+data/rtc/
+data/analysis/
+data/vectors/
+data/validation/
+
+# external data — downloaded manually, large
+data/external/
+
+# python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# outputs — figures committed, analysis data not
+outputs/analysis/

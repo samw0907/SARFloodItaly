@@ -150,7 +150,7 @@ def run_download(config=None):
     user, password = get_cdse_credentials()
     token = get_access_token(user, password)
 
-    bbox = config["study_area"]["combined_bbox"]
+    bbox = config["study_area"].get("processing_bbox", config["study_area"]["combined_bbox"])
     output_dir = config["paths"]["raw_scenes"]
     all_dates = config["scenes"]["pre"] + config["scenes"]["post"]
 

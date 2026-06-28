@@ -92,11 +92,11 @@ def compute_metrics(pred, ref):
 
 def calibrate_threshold(
     change_vv, change_vh, ref_raster, permanent_water,
-    min_pixels, threshold_range=(1.0, 12.0), steps=30
+    min_pixels, threshold_range=(1.0, 12.0), steps=30,
+    steep_mask=None, mode="directional_decrease"
 ):
     """
-    Sweep combined magnitude thresholds to find the IoU-maximising value.
-    Uses the maximum flood extent reference as the calibration target.
+    Sweep thresholds to find the IoU-maximising value against a reference raster.
 
     Returns:
         optimal_threshold  float
@@ -108,7 +108,8 @@ def calibrate_threshold(
 
     sweep_results = []
     for t in thresholds:
-        mask = apply_flood_mask(change_vv, change_vh, t, permanent_water)
+        mask = apply_flood_mask(change_vv, change_vh, t,
+                                permanent_water, steep_mask, mode)
         mask = remove_small_patches(mask, min_pixels)
         metrics = compute_metrics(mask, ref_raster)
         sweep_results.append({
@@ -122,7 +123,8 @@ def calibrate_threshold(
     best = max(sweep_results, key=lambda x: x["iou"])
     optimal_threshold = best["threshold"]
 
-    best_mask = apply_flood_mask(change_vv, change_vh, optimal_threshold, permanent_water)
+    best_mask = apply_flood_mask(change_vv, change_vh, optimal_threshold,
+                                 permanent_water, steep_mask, mode)
     best_mask = remove_small_patches(best_mask, min_pixels)
     best_metrics = compute_metrics(best_mask, ref_raster)
 
@@ -201,6 +203,19 @@ def run_validation(config=None):
         jrc_path, clipped_profile, jrc_threshold
     )
 
+    # Load terrain slope mask if available
+    steep_mask = None
+    mode = config["change_detection"].get("mode", "directional_decrease")
+    if "terrain" in config and "slope_mask" in config["terrain"]:
+        slope_path = config["terrain"]["slope_mask"]
+        if os.path.exists(slope_path):
+            from src.pipeline.terrain import load_slope_mask
+            print("  Loading terrain slope mask for threshold calibration...")
+            steep_mask = load_slope_mask(
+                config, clipped_profile["transform"],
+                (clipped_profile["height"], clipped_profile["width"])
+            )
+
     print("\nLoading EMSR reference products...")
     ref_path_cfg = {
         "peak":     config["validation"].get("emsr_peak"),
@@ -242,7 +257,9 @@ def run_validation(config=None):
         ref_rasters[calib_target], permanent_water,
         min_pixels,
         threshold_range=(1.0, 15.0),
-        steps=30
+        steps=30,
+        steep_mask=steep_mask,
+        mode=mode,
     )
 
     print(f"\nOptimal threshold: {optimal_threshold} dB")
@@ -282,9 +299,14 @@ def run_validation(config=None):
     else:
         print(f"  Threshold unchanged at {current_threshold} dB")
 
+    terrain_excluded_ha = (
+        round(int(steep_mask.sum()) * pixel_area_ha, 1) if steep_mask is not None else 0
+    )
+
     summary = {
         "calibrated_threshold_db": optimal_threshold,
         "calibration_reference": calib_target,
+        "detection_mode": mode,
         "reference_areas_ha": ref_areas,
         "metrics": all_metrics,
         "threshold_sweep": sweep_results,
@@ -293,6 +315,7 @@ def run_validation(config=None):
         "permanent_water_ha": round(
             int(permanent_water.sum()) * pixel_area_ha, 1
         ) if permanent_water is not None else 0,
+        "terrain_excluded_ha": terrain_excluded_ha,
     }
 
     summary_path = os.path.join(validation_dir, "validation_summary.json")

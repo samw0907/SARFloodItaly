@@ -65,32 +65,68 @@ def load_jrc_water_mask(jrc_path, target_profile, occurrence_threshold=75):
     return permanent_water
 
 
-def apply_flood_mask(change_vv, change_vh, threshold_db, permanent_water_mask=None):
+def apply_flood_mask(change_vv, change_vh, threshold_db,
+                     permanent_water_mask=None, steep_mask=None,
+                     mode="directional_decrease"):
     """
-    Classify flooded pixels based on combined VV+VH change magnitude.
+    Classify flooded pixels from SAR change detection.
 
-    Combined magnitude sqrt(VV² + VH²) captures large backscatter change
-    regardless of direction. For open-water flooding (flat terrain, specular
-    reflection) the dominant signal is a large decrease in both VV and VH.
-    For flooded-vegetation events double-bounce produces large increases.
-    Combined magnitude is sensitive to both, so threshold calibration against
-    the reference delineation selects the appropriate operating point.
+    Two modes:
+      directional_decrease (default):
+        Detects only large DECREASES in backscatter, using
+        sqrt(min(dVV,0)² + min(dVH,0)²). Only negative changes contribute,
+        so crop growth (positive change) is ignored. This is the correct mode
+        for open-water flooding on flat terrain, where specular reflection
+        causes backscatter to fall. Soil-moisture-induced decreases produce
+        smaller magnitudes and are suppressed by the threshold.
+
+      pol_ratio:
+        Polarization ratio change (VH_change − VV_change). Open water causes
+        specular reflection that drops VV far more than VH; wet soil changes
+        both equally. This is the most discriminative feature when rainfall
+        causes widespread soil moisture increase (the Emilia-Romagna May 2023
+        confound). Large positive value = VV fell more than VH = likely flood.
+
+      vv_only:
+        VV-only directional decrease: max(−dVV, 0). Simpler than pol_ratio
+        and avoids VH noise; useful as a reference comparison.
+
+      combined_magnitude:
+        Detects any large change regardless of direction via sqrt(dVV²+dVH²).
+        Use when flooded vegetation (double-bounce = backscatter increase) is
+        expected alongside open water.
 
     A pixel is classified as flooded if:
-    - combined magnitude >= threshold (large change in either direction)
-    - AND it is not classified as permanent water
-
-    Returns binary flood mask: 1 = flooded, 0 = not flooded.
+      - change metric >= threshold
+      - AND not permanent water (JRC mask)
+      - AND not steep terrain (slope mask)
+    Returns binary mask: 1 = flooded, 0 = not flooded.
     """
-    combined = np.sqrt(change_vv**2 + change_vh**2)
+    if mode == "directional_decrease":
+        vv_dec = np.minimum(change_vv, 0.0)
+        vh_dec = np.minimum(change_vh, 0.0)
+        metric = np.sqrt(vv_dec ** 2 + vh_dec ** 2)
+    elif mode == "pol_ratio":
+        # Polarization ratio change: VH_change − VV_change.
+        # Open water (specular): VV drops far more than VH → metric large positive.
+        # Wet soil after rain: both polarisations change equally → metric near zero.
+        # Physically the most discriminative feature for this event type.
+        metric = change_vh - change_vv
+    elif mode == "vv_only":
+        metric = np.maximum(-change_vv, 0.0)
+    else:
+        metric = np.sqrt(change_vv ** 2 + change_vh ** 2)
 
-    flood_mask = np.zeros_like(combined, dtype=np.uint8)
-    flood_mask[combined >= threshold_db] = 1
+    flood_mask = np.zeros_like(metric, dtype=np.uint8)
+    flood_mask[metric >= threshold_db] = 1
 
     if permanent_water_mask is not None:
         flood_mask[permanent_water_mask == 1] = 0
 
-    flood_mask[np.isnan(combined)] = 0
+    if steep_mask is not None:
+        flood_mask[steep_mask] = 0
+
+    flood_mask[np.isnan(metric)] = 0
 
     return flood_mask
 
@@ -200,6 +236,8 @@ def run_change_detection(config=None):
     pixel_area_ha = (config["processing"]["spacing"] ** 2) / 10000
     min_pixels = int(0.5 / pixel_area_ha)
 
+    mode = config["change_detection"].get("mode", "directional_decrease")
+
     print("Loading composites...")
     pre_vv, profile = load_composite(os.path.join(analysis_dir, "pre_composite_VV.tif"))
     post_vv, _ = load_composite(os.path.join(analysis_dir, "post_composite_VV.tif"))
@@ -240,11 +278,27 @@ def run_change_detection(config=None):
     # Load permanent water mask
     permanent_water = load_jrc_water_mask(jrc_path, clipped_profile, jrc_threshold)
 
+    # Load terrain slope mask if configured
+    steep_mask = None
+    if "terrain" in config and "slope_mask" in config["terrain"]:
+        slope_path = config["terrain"]["slope_mask"]
+        if os.path.exists(slope_path):
+            from src.pipeline.terrain import load_slope_mask
+            print("  Loading terrain slope mask...")
+            steep_mask = load_slope_mask(
+                config, clipped_profile["transform"],
+                (clipped_profile["height"], clipped_profile["width"])
+            )
+            excluded_pct = steep_mask.mean() * 100
+            print(f"  Terrain mask: {excluded_pct:.1f}% of clipped area excluded as steep")
+        else:
+            print("  WARNING: slope_mask path configured but file not found — skipping terrain filter")
+
     # Apply flood classification
-    print(f"Applying flood mask (combined magnitude threshold: {threshold_db} dB)...")
+    print(f"Applying flood mask ({mode} threshold: {threshold_db} dB)...")
     flood_mask = apply_flood_mask(
         change_vv_clipped, change_vh_clipped,
-        threshold_db, permanent_water
+        threshold_db, permanent_water, steep_mask, mode
     )
 
     # Remove small patches
